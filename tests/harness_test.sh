@@ -27,5 +27,8 @@ check "CHALLENGE c12 accept " mock.log
 check "CHALLENGE c13 decline reason=later" mock.log
 check "CLAIM g1" mock.log
 check "[g1] game over: timeout, winner white" harness.log
+if grep -q 'event stream closed (HTTP 200)' "$dir/harness.log"; then
+    echo "FAIL: clean event-stream reconnects should be quiet"; fail=1
+fi
 [ $fail = 0 ] || { echo "--- mock.log"; cat "$dir/mock.log"; echo "--- harness.log"; cat "$dir/harness.log"; }
 exit $fail

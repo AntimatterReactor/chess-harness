@@ -43,11 +43,7 @@ class H(BaseHTTPRequestHandler):
                         ch("c3", "rapid", "chess960")]
                        + [ch(f"c{i}", "rapid", "standard") for i in range(4, 14)]  # c2 + 9 fill the 10 slots; c13 is one too many
                        + [{"type": "gameStart", "game": {"gameId": "g1"}}])
-            for _ in range(60):  # keep-alives until the test kills us
-                time.sleep(0.5)
-                self.wfile.write(b"\n")
-                self.wfile.flush()
-            return
+            return  # a clean HTTP 200 close should reconnect quietly
         if self.path == "/api/bot/game/stream/g1":
             st = {"type": "gameState", "moves": "", "wtime": 600000, "btime": 600000, "winc": 0, "binc": 0,
                   "status": "started"}
@@ -84,6 +80,7 @@ class H(BaseHTTPRequestHandler):
             tools = [m for m in msgs if m["role"] == "tool"]
             if not tools:
                 if (req["model"] == "test/model" and req["provider"]["only"] == ["DeepSeek", "DeepInfra"]
+                        and req["provider"]["order"] == ["DeepSeek", "DeepInfra"]
                         and req["provider"]["require_parameters"] and len(req["tools"]) == 5):
                     log("REQUEST_OK")
                 u = msgs[1]["content"]

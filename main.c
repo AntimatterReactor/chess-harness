@@ -2,8 +2,8 @@
  *
  *   LICHESS_TOKEN=... OPENROUTER_API_KEY=... ./harness
  *
- * Env: OPENROUTER_MODEL (default deepseek/deepseek-v4.1-flash-1214), OPENROUTER_PROVIDERS (comma list,
- * e.g. "DeepSeek,DeepInfra": only these providers are used), LICHESS_URL and OPENROUTER_URL
+ * Env: OPENROUTER_MODEL (default deepseek/deepseek-v4.1-flash-1214), OPENROUTER_PROVIDERS (ordered comma list,
+ * e.g. "fireworks/spot/flex,deepseek": first choice then fallbacks), LICHESS_URL and OPENROUTER_URL
  * (base URLs, overridden by the tests' mock server).
  *
  * One thread follows the event stream and accepts standard rapid/classical/correspondence
@@ -181,10 +181,13 @@ static long http(const char *url, const char *key, const char *body, int json, S
     curl_easy_setopt(c, CURLOPT_WRITEDATA, k);
     if (body) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
     if (timeout_s > 0) curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
-    if (k->fn) {  /* streams: drop a connection that sends nothing (not even keep-alives) for 60s */
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
-        if (k->tick) {
+    if (k->fn) {
+        curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(c, CURLOPT_TCP_KEEPIDLE, 60L);
+        curl_easy_setopt(c, CURLOPT_TCP_KEEPINTVL, 60L);
+        if (k->tick) {  /* game streams: claim victories and drop connections silent for 60s */
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
             curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
             curl_easy_setopt(c, CURLOPT_XFERINFODATA, k);
             curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
@@ -193,7 +196,7 @@ static long http(const char *url, const char *key, const char *body, int json, S
     long code = -1;
     CURLcode rc = curl_easy_perform(c);
     if (rc == CURLE_OK || k->fn) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    if (rc != CURLE_OK && !k->fn) fprintf(stderr, "harness: %s: %s\n", url, curl_easy_strerror(rc));
+    if (rc != CURLE_OK) fprintf(stderr, "harness: %s: %s\n", url, curl_easy_strerror(rc));
     curl_slist_free_all(h);
     curl_easy_cleanup(c);
     return code ? code : -1;
@@ -412,11 +415,15 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
     yyjson_mut_obj_add_bool(d, prov, "require_parameters", true);  /* only providers that support tools */
     if (PROVIDERS && *PROVIDERS) {
         yyjson_mut_val *only = yyjson_mut_obj_add_arr(d, prov, "only");
+        yyjson_mut_val *order = yyjson_mut_obj_add_arr(d, prov, "order");
         char list[512], *save, *p;
         snprintf(list, sizeof list, "%s", PROVIDERS);
         for (p = strtok_r(list, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
             while (*p == ' ') p++;
-            if (*p) yyjson_mut_arr_add_strcpy(d, only, p);
+            if (*p) {
+                yyjson_mut_arr_add_strcpy(d, only, p);
+                yyjson_mut_arr_add_strcpy(d, order, p);
+            }
         }
     }
 
@@ -722,7 +729,7 @@ int main(void)
         c = http(url, TOKEN, NULL, 0, &ev, 0);
         free(ev.b.p);
         if (c == 401) { fprintf(stderr, "harness: Lichess rejected the token (401)\n"); return 1; }
-        fprintf(stderr, "harness: event stream closed (HTTP %ld), reconnecting\n", c);
+        if (c > 0 && c != 200) fprintf(stderr, "harness: event stream closed (HTTP %ld), reconnecting\n", c);
         sleep(c == 429 ? 60 : 5);
     }
 }

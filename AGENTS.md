@@ -41,7 +41,7 @@ autoreconf -i && ./configure && make && make check
    `curl -X POST -H "Authorization: Bearer $LICHESS_TOKEN" https://lichess.org/api/bot/account/upgrade`
 3. Fill in `.env` next to `./harness` (template: `.env.example`; `.env` is gitignored, never commit it):
    `LICHESS_TOKEN`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` (default `deepseek/deepseek-v4.1-flash-1214`),
-   optional `OPENROUTER_PROVIDERS="DeepSeek,DeepInfra"`. Variables already set in the shell override `.env`.
+   optional `OPENROUTER_PROVIDERS="fireworks/spot/flex,deepseek,deepinfra"` (first choice, then fallbacks). Variables already set in the shell override `.env`.
    Then run `./harness`.
    Logs go to stderr, one line per tool call, prefixed with the game id.
 
@@ -56,8 +56,8 @@ What the harness does:
 - Move-time budget: 1/20 of our clock plus 3/4 of the increment, at most 3 min and half the clock; 5 min for
   correspondence. After 3 bad tool calls, 30 LLM round-trips, a hard OpenRouter error (4xx) or the budget
   running out, the harness plays the first legal move so the game goes on.
-- OpenRouter requests send `provider.require_parameters=true` (only providers that support tools) and
-  `provider.only` from `OPENROUTER_PROVIDERS`.
+- OpenRouter requests send `provider.require_parameters=true` (only providers that support tools), plus
+  `provider.only` and `provider.order` from `OPENROUTER_PROVIDERS` (first choice, then fallbacks).
 - When the game stream says `opponentGone` with `claimWinInSeconds`, the harness waits that long and POSTs
   `/api/bot/game/{id}/claim-victory` (retrying every 5 s if refused); `gone:false` cancels it.
 - Not done: chat replies, takebacks (Lichess bots can't take back anyway).
