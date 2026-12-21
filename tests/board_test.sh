@@ -24,4 +24,29 @@ expect "ep"              "En passant capture possible on e3."           "rnbqkbn
 expect "bad fen"         "invalid FEN"                                  "8/8/8/8/8/8/8/8 w - -"
 expect "bad rank"        "invalid FEN"                                  "rnbqkbnr/ppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -"
 expect "bad square"      "bad square"                                   info "$START" z9
+PIN="rnbqk1nr/pppp1ppp/8/4p3/1b1P4/2N5/PPP1PPPP/R1BQKBNR w KQkq - 2 3"
+expect "mate"            "Checkmate. White wins."                       "$SCHOLAR"
+expect "stalemate"       "Stalemate. The game is a draw."               "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
+expect "legal count"     "Legal moves available: 20."                   "$START"
+expect "pin describe"    "Pinned: white knight on c3 is pinned to its king by black bishop on b4." "$PIN"
+expect "pin info"        "Pinned to its king by black bishop on b4."   info "$PIN" c3
+expect "pinned no moves" "Legal moves: none."                           info "$PIN" c3
+expect "piece moves"     "Legal moves: b1c3 b1a3."                      info "$START" b1
+expect "xray battery"    "X-ray control by white (lined up behind): white rook on a1." info "4k3/8/8/8/8/8/R7/R3K3 w - - 0 1" a8
+expect "moves list"      "  white knight on g1: g1h3 g1f3"              moves "$START"
+expect "moves mate"      "none: checkmate."                             moves "$SCHOLAR"
+expect "play ep"         "rnbqkbnr/1pp1pppp/p7/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3" play "$START" e2e4 a7a6 e4e5 d7d5
+expect "play ep take"    "rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3" play "$START" e2e4 a7a6 e4e5 d7d5 e5d6
+expect "play promo"      "N7/7k/8/8/8/8/8/K7 b - - 0 1"                 play "8/P6k/8/8/8/8/8/K7 w - - 0 1" a7a8n
+expect "play castle"     "4k2r/8/8/8/8/8/8/r4RK1 w k - 0 2"             play "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1" e1g1 a8a1
+expect "play castle e1h1"  "2kr3r/8/8/8/8/8/8/R4RK1 w - - 2 2"           play "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1" e1h1 e8a8
+expect "play illegal"    "illegal move 'e2e5'"                          play "$START" e2e5
+expect "play bad uci"    "illegal move 'zz'"                            play "$START" zz
+expect "bad castling"    "bad castling field"                           "4k3/8/8/8/8/8/8/4K3 w KKKKKK - 0 1"
+# Reference perft counts (chessprogramming.org) validate move generation end to end.
+expect "perft start"     "197281"                                       perft "$START" 4
+expect "perft kiwipete"  "97862"                                        perft "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1" 3
+expect "perft pos3"      "674624"                                       perft "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1" 5
+expect "perft pos4"      "9467"                                         perft "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1" 3
+expect "perft pos5"      "62379"                                        perft "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8" 3
 exit $fail

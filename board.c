@@ -1,8 +1,11 @@
 /* board: describe a chess position from FEN, in plain text for an LLM.
  *
  *   board "<FEN>"              describe the whole position
- *   board info "<FEN>" <sq>    what the piece on <sq> attacks/defends,
- *                              and what attacks/defends that square
+ *   board info "<FEN>" <sq>    what the piece on <sq> attacks/defends, its pins,
+ *                              x-rays and legal moves, and what attacks/defends it
+ *   board moves "<FEN>"        every legal move, in UCI, grouped by piece
+ *   board play "<FEN>" <uci>.. apply UCI moves (as Lichess sends them), print the new FEN
+ *   board perft "<FEN>" <n>    count leaf positions at depth n (move generator self-check)
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -93,7 +96,7 @@ static const char *parse_fen(const char *fen, Pos *p)
     p->side = side[0];
 
     if (strcmp(castling, "-")) {
-        if (strspn(castling, "KQkq") != strlen(castling)) return "bad castling field";
+        if (strlen(castling) > 4 || strspn(castling, "KQkq") != strlen(castling)) return "bad castling field";
     }
     strcpy(p->castling, castling);
 
@@ -159,6 +162,188 @@ static int king_sq(const Pos *p, int white)
     return -1;
 }
 
+static int attacked(const Pos *p, int s, int by_white) { int a[16]; return attackers_of(p, s, by_white, a) > 0; }
+static int sgn(int x) { return (x > 0) - (x < 0); }
+static int attacks_sq(const Pos *p, int from, int to)
+{
+    int a[32], n = attacks_from(p, from, a);
+    for (int i = 0; i < n; i++) if (a[i] == to) return 1;
+    return 0;
+}
+
+/* Does a piece slide along direction (df, dr)? */
+static int slides_along(char pc, int df, int dr)
+{
+    char c = (char)tolower((unsigned char)pc);
+    return c == 'q' || (c == 'r' && (!df || !dr)) || (c == 'b' && df && dr);
+}
+
+/* If the piece on s is pinned to its own king, return the pinner's square, else -1. */
+static int pinned_by(const Pos *p, int s)
+{
+    char pc = p->sq[s];
+    if (pc == '.' || tolower((unsigned char)pc) == 'k') return -1;
+    int white = is_white(pc), k = king_sq(p, white);
+    int fd = s % 8 - k % 8, rd = s / 8 - k / 8;
+    if (fd && rd && abs(fd) != abs(rd)) return -1;
+    int df = sgn(fd), dr = sgn(rd), f = k % 8 + df, r = k / 8 + dr;
+    for (; r * 8 + f != s; f += df, r += dr)
+        if (p->sq[r * 8 + f] != '.') return -1;
+    for (f += df, r += dr; f >= 0 && f < 8 && r >= 0 && r < 8; f += df, r += dr) {
+        char t = p->sq[r * 8 + f];
+        if (t == '.') continue;
+        return is_white(t) != white && slides_along(t, df, dr) ? r * 8 + f : -1;
+    }
+    return -1;
+}
+
+/* Pieces of the given color lined up behind a direct attacker of target (batteries). */
+static int xrays_of(const Pos *p, int target, int white, int out[])
+{
+    static const int dirs[8][2] = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};
+    int n = 0;
+    for (int d = 0; d < 8; d++) {
+        int df = dirs[d][0], dr = dirs[d][1], front = 1;
+        for (int f = target % 8 + df, r = target / 8 + dr; f >= 0 && f < 8 && r >= 0 && r < 8; f += df, r += dr) {
+            int s = r * 8 + f;
+            char t = p->sq[s];
+            if (t == '.') continue;
+            if (is_white(t) != white) break;
+            if (front) { if (!attacks_sq(p, s, target)) break; front = 0; continue; }
+            if (!slides_along(t, df, dr)) break;
+            out[n++] = s;
+        }
+    }
+    return n;
+}
+
+typedef struct { int from, to; char promo; } Move;  /* promo: 0 or q r b n */
+
+static void move_uci(Move m, char out[6])
+{
+    sq_name(m.from, out);
+    sq_name(m.to, out + 2);
+    out[4] = m.promo;
+    out[5] = 0;
+}
+
+static Pos make_move(const Pos *p, Move m)
+{
+    Pos q = *p;
+    char pc = p->sq[m.from], lc = (char)tolower((unsigned char)pc);
+    int white = is_white(pc), capture = p->sq[m.to] != '.';
+    q.sq[m.to] = m.promo ? (white ? (char)toupper((unsigned char)m.promo) : m.promo) : pc;
+    q.sq[m.from] = '.';
+    if (lc == 'p' && m.to == p->ep && m.from % 8 != m.to % 8) {
+        q.sq[m.to + (white ? -8 : 8)] = '.';
+        capture = 1;
+    }
+    if (lc == 'k' && abs(m.to - m.from) == 2) {  /* castling: bring the rook over */
+        int rf = m.to > m.from ? m.from + 3 : m.from - 4, rt = (m.from + m.to) / 2;
+        q.sq[rt] = q.sq[rf];
+        q.sq[rf] = '.';
+    }
+    char keep[5];
+    int k = 0;
+    for (const char *c = p->castling; *c; c++) {
+        if (*c == '-') continue;
+        int ks = isupper((unsigned char)*c) ? 4 : 60, rs = ks + (tolower((unsigned char)*c) == 'k' ? 3 : -4);
+        if (m.from != ks && m.from != rs && m.to != rs) keep[k++] = *c;
+    }
+    keep[k] = 0;
+    strcpy(q.castling, k ? keep : "-");
+    q.ep = -1;
+    if (lc == 'p' && abs(m.to - m.from) == 16) {  /* record ep only if an enemy pawn can take */
+        char opp = white ? 'p' : 'P';
+        int tf = m.to % 8;
+        if ((tf > 0 && q.sq[m.to - 1] == opp) || (tf < 7 && q.sq[m.to + 1] == opp))
+            q.ep = (m.from + m.to) / 2;
+    }
+    q.halfmove = lc == 'p' || capture ? 0 : p->halfmove + 1;
+    q.fullmove += !white;
+    q.side = white ? 'b' : 'w';
+    return q;
+}
+
+/* All legal moves for the side to move. Returns count. */
+static int gen_legal(const Pos *p, Move out[])
+{
+    int white = p->side == 'w', nc = 0, n = 0, a[32];
+    Move cand[256];
+#define PUSH(f, t, pr) (cand[nc++] = (Move){(f), (t), (pr)})
+    for (int s = 0; s < 64; s++) {
+        char pc = p->sq[s];
+        if (pc == '.' || is_white(pc) != white) continue;
+        int k = attacks_from(p, s, a);
+        if (tolower((unsigned char)pc) == 'p') {
+            int dir = white ? 8 : -8, tg[4], nt = 0;
+            if (p->sq[s + dir] == '.') {
+                tg[nt++] = s + dir;
+                if (s / 8 == (white ? 1 : 6) && p->sq[s + 2 * dir] == '.') tg[nt++] = s + 2 * dir;
+            }
+            for (int i = 0; i < k; i++) {
+                char t = p->sq[a[i]];
+                if ((t != '.' && is_white(t) != white) || a[i] == p->ep) tg[nt++] = a[i];
+            }
+            for (int i = 0; i < nt; i++) {
+                if (tg[i] / 8 == 0 || tg[i] / 8 == 7)
+                    for (const char *pr = "qrbn"; *pr; pr++) PUSH(s, tg[i], *pr);
+                else
+                    PUSH(s, tg[i], 0);
+            }
+        } else {
+            for (int i = 0; i < k; i++) {
+                char t = p->sq[a[i]];
+                if (t == '.' || is_white(t) != white) PUSH(s, a[i], 0);
+            }
+        }
+    }
+    /* shortcut: standard castling only (king e1/e8, rooks in the corners), add Chess960 if we accept it */
+    int ks = white ? 4 : 60;
+    if (p->sq[ks] == (white ? 'K' : 'k') && !attacked(p, ks, !white)) {
+        for (int side = 0; side < 2; side++) {
+            if (!strchr(p->castling, (white ? "KQ" : "kq")[side])) continue;
+            int dir = side ? -1 : 1, rs = side ? ks - 4 : ks + 3, ok = p->sq[rs] == (white ? 'R' : 'r');
+            for (int x = ks + dir; ok && x != rs; x += dir) ok = p->sq[x] == '.';
+            if (ok && !attacked(p, ks + dir, !white)) PUSH(ks, ks + 2 * dir, 0);
+        }
+    }
+#undef PUSH
+    for (int i = 0; i < nc; i++) {
+        Pos q = make_move(p, cand[i]);
+        if (!attacked(&q, king_sq(&q, white), !white)) out[n++] = cand[i];
+    }
+    return n;
+}
+
+static long perft(const Pos *p, int depth)
+{
+    Move m[256];
+    int n = gen_legal(p, m);
+    if (depth <= 1) return depth == 1 ? n : 1;
+    long total = 0;
+    for (int i = 0; i < n; i++) { Pos q = make_move(p, m[i]); total += perft(&q, depth - 1); }
+    return total;
+}
+
+static void print_fen(const Pos *p)
+{
+    char nm[3];
+    for (int r = 7; r >= 0; r--) {
+        int run = 0;
+        for (int f = 0; f < 8; f++) {
+            char c = p->sq[r * 8 + f];
+            if (c == '.') { run++; continue; }
+            if (run) putchar('0' + run), run = 0;
+            putchar(c);
+        }
+        if (run) putchar('0' + run);
+        if (r) putchar('/');
+    }
+    if (p->ep >= 0) sq_name(p->ep, nm); else strcpy(nm, "-");
+    printf(" %c %s %s %d %d\n", p->side, p->castling, nm, p->halfmove, p->fullmove);
+}
+
 /* "white knight on f3, black pawn on e5" (or "none") */
 static void print_pieces_at(const Pos *p, const int *sqs, int n)
 {
@@ -182,6 +367,16 @@ static void describe(const Pos *p)
         printf("%s is in check from: ", white_to_move ? "White" : "Black");
         print_pieces_at(p, chk, nchk);
         printf(".\n");
+    }
+    Move mv[256];
+    int nmv = gen_legal(p, mv);
+    if (!nmv) printf(nchk ? "Checkmate. %s wins.\n" : "Stalemate. The game is a draw.\n", white_to_move ? "Black" : "White");
+    else printf("Legal moves available: %d.\n", nmv);
+    for (int s = 0; s < 64; s++) {
+        int by = pinned_by(p, s);
+        if (by < 0) continue;
+        printf("Pinned: "); print_pieces_at(p, &s, 1);
+        printf(" is pinned to its king by "); print_pieces_at(p, &by, 1); printf(".\n");
     }
 
     const char *c = p->castling;
@@ -242,6 +437,10 @@ static void info(const Pos *p, int s)
         nb = attackers_of(p, s, 0, def);
         printf("Controlled by white: "); print_pieces_at(p, att, nw); printf(".\n");
         printf("Controlled by black: "); print_pieces_at(p, def, nb); printf(".\n");
+        nw = xrays_of(p, s, 1, att);
+        nb = xrays_of(p, s, 0, def);
+        printf("X-ray control by white (lined up behind): "); print_pieces_at(p, att, nw); printf(".\n");
+        printf("X-ray control by black (lined up behind): "); print_pieces_at(p, def, nb); printf(".\n");
         return;
     }
 
@@ -266,12 +465,68 @@ static void info(const Pos *p, int s)
     nw = attackers_of(p, s, white, def);
     printf("Attacked by: "); print_pieces_at(p, att, nb); printf(".\n");
     printf("Defended by: "); print_pieces_at(p, def, nw); printf(".\n");
-    /* shortcut: no pins or x-rays (a rook behind a rook is not counted); add with move generation */
+    nb = xrays_of(p, s, !white, att);
+    nw = xrays_of(p, s, white, def);
+    printf("X-ray attackers (lined up behind): "); print_pieces_at(p, att, nb); printf(".\n");
+    printf("X-ray defenders (lined up behind): "); print_pieces_at(p, def, nw); printf(".\n");
+    /* shortcut: x-rays through enemy pieces (skewers, discovered attacks) are not listed, add if the LLM misses them */
+    int by = pinned_by(p, s);
+    if (by >= 0) { printf("Pinned to its king by "); print_pieces_at(p, &by, 1); printf(".\n"); }
+
+    Move mv[256];
+    char u[6];
+    int n = gen_legal(p, mv), any = 0;
+    printf("Legal moves:");
+    for (int i = 0; i < n; i++)
+        if (mv[i].from == s) { move_uci(mv[i], u); printf(" %s", u); any = 1; }
+    printf("%s\n", any ? "." : white == (p->side == 'w') ? " none." : " none (not this side's turn).");
+}
+
+static void list_moves(const Pos *p)
+{
+    Move mv[256];
+    char u[6];
+    int n = gen_legal(p, mv);
+    printf("Legal moves for %s (%d):\n", p->side == 'w' ? "White" : "Black", n);
+    if (!n) printf("  none: %s.\n", attacked(p, king_sq(p, p->side == 'w'), p->side != 'w') ? "checkmate" : "stalemate");
+    for (int s = 0; s < 64; s++) {
+        int any = 0;
+        for (int i = 0; i < n; i++) {
+            if (mv[i].from != s) continue;
+            if (!any++) { printf("  "); print_pieces_at(p, &s, 1); printf(":"); }
+            move_uci(mv[i], u);
+            printf(" %s", u);
+        }
+        if (any) printf("\n");
+    }
+}
+
+/* Parse a UCI move from outside and accept it only if it is legal here. */
+static int parse_legal_uci(const Pos *p, const char *uci, Move *out)
+{
+    size_t len = strlen(uci);
+    if (len != 4 && len != 5) return 0;
+    char a[3] = {uci[0], uci[1], 0}, b[3] = {uci[2], uci[3], 0};
+    int from = parse_sq(a), to = parse_sq(b);
+    char promo = len == 5 ? uci[4] : 0;
+    if (from < 0 || to < 0 || (len == 5 && !strchr("qrbn", promo))) return 0;
+    /* Lichess may send castling as king-takes-own-rook (e1h1); map it to e1g1 */
+    char k = p->sq[from], r = p->sq[to];
+    if (tolower((unsigned char)k) == 'k' && tolower((unsigned char)r) == 'r' && is_white(k) == is_white(r)
+        && from / 8 == to / 8 && !promo)
+        to = from + (to > from ? 2 : -2);
+    Move mv[256];
+    int n = gen_legal(p, mv);
+    for (int i = 0; i < n; i++)
+        if (mv[i].from == from && mv[i].to == to && mv[i].promo == promo) { *out = mv[i]; return 1; }
+    return 0;
 }
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: board \"<FEN>\"\n       board info \"<FEN>\" <square>\n");
+    fprintf(stderr, "usage: board \"<FEN>\"\n       board info \"<FEN>\" <square>\n"
+                    "       board moves \"<FEN>\"\n       board play \"<FEN>\" <uci> [<uci>...]\n"
+                    "       board perft \"<FEN>\" <depth>\n");
     return 2;
 }
 
@@ -291,5 +546,27 @@ int main(int argc, char **argv)
         info(&p, s);
         return 0;
     }
-    return usage();
+    if (argc < 3 || (strcmp(argv[1], "moves") && strcmp(argv[1], "play") && strcmp(argv[1], "perft")))
+        return usage();
+    if ((err = parse_fen(argv[2], &p))) { fprintf(stderr, "board: invalid FEN: %s\n", err); return 1; }
+    if (!strcmp(argv[1], "moves")) {
+        if (argc != 3) return usage();
+        list_moves(&p);
+    } else if (!strcmp(argv[1], "perft")) {
+        int d = argc == 4 ? atoi(argv[3]) : 0;
+        if (d < 1 || d > 6) { fprintf(stderr, "board: perft depth must be 1..6\n"); return 1; }
+        printf("%ld\n", perft(&p, d));
+    } else {
+        if (argc < 4) return usage();
+        for (int i = 3; i < argc; i++) {
+            Move m;
+            if (!parse_legal_uci(&p, argv[i], &m)) {
+                fprintf(stderr, "board: illegal move '%s' (move %d of the list)\n", argv[i], i - 2);
+                return 1;
+            }
+            p = make_move(&p, m);
+        }
+        print_fen(&p);
+    }
+    return 0;
 }

@@ -16,3 +16,4 @@ test-driver
 *.trs
 .deps/
 .*.swp
+harness
