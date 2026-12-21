@@ -2,7 +2,7 @@
 import json, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-moved = threading.Event()
+moved, claimed = threading.Event(), threading.Event()
 
 def log(*a):
     print(*a, flush=True)
@@ -26,6 +26,11 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write((json.dumps(o) + "\n").encode())
             self.wfile.flush()
 
+    def lines_more(self, objs):
+        for o in objs:
+            self.wfile.write((json.dumps(o) + "\n").encode())
+        self.wfile.flush()
+
     def do_GET(self):
         if self.headers.get("Authorization") != "Bearer lt":
             return self.send({"error": "no token"}, 401)
@@ -35,7 +40,9 @@ class H(BaseHTTPRequestHandler):
             ch = lambda i, speed, var: {"type": "challenge", "challenge": {"id": i, "speed": speed,
                 "variant": {"key": var}, "challenger": {"id": "opp", "name": "Opp"}}}
             self.lines([ch("c1", "blitz", "standard"), ch("c2", "rapid", "standard"),
-                        ch("c3", "rapid", "chess960"), {"type": "gameStart", "game": {"gameId": "g1"}}])
+                        ch("c3", "rapid", "chess960")]
+                       + [ch(f"c{i}", "rapid", "standard") for i in range(4, 14)]  # c2 + 9 fill the 10 slots; c13 is one too many
+                       + [{"type": "gameStart", "game": {"gameId": "g1"}}])
             for _ in range(60):  # keep-alives until the test kills us
                 time.sleep(0.5)
                 self.wfile.write(b"\n")
@@ -48,7 +55,9 @@ class H(BaseHTTPRequestHandler):
                          "clock": {"initial": 600000, "increment": 0}, "white": {"id": "chessbot", "name": "ChessBot"},
                          "black": {"id": "opp", "name": "Opp"}, "state": st}])
             moved.wait(20)
-            self.wfile.write((json.dumps(dict(st, moves="e2e4", status="resign", winner="white")) + "\n").encode())
+            self.lines_more([dict(st, moves="e2e4"), {"type": "opponentGone", "gone": True, "claimWinInSeconds": 1}])
+            claimed.wait(20)
+            self.lines_more([dict(st, moves="e2e4", status="timeout", winner="white")])
             return
         self.send({"error": "not found"}, 404)
 
@@ -58,6 +67,10 @@ class H(BaseHTTPRequestHandler):
         if p.startswith("/api/challenge/"):
             _, _, _, cid, action = p.split("/")
             log("CHALLENGE", cid, action, body)
+            return self.send({"ok": True})
+        if p == "/api/bot/game/g1/claim-victory":
+            log("CLAIM g1")
+            claimed.set()
             return self.send({"ok": True})
         if p.startswith("/api/bot/game/g1/move/"):
             log("MOVE", p.rsplit("/", 1)[1])

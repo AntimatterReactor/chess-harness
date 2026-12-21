@@ -39,18 +39,16 @@ autoreconf -i && ./configure && make && make check
    `bot:play` scope (`challenge:read` is not needed: bot accounts get challenges on the event stream).
 2. Upgrade it to BOT once (irreversible, only on an account that has never played a game):
    `curl -X POST -H "Authorization: Bearer $LICHESS_TOKEN" https://lichess.org/api/bot/account/upgrade`
-3. Run it:
-   ```sh
-   export LICHESS_TOKEN=... OPENROUTER_API_KEY=...
-   export OPENROUTER_MODEL=deepseek/deepseek-chat      # default; bump when DeepSeek ships a new one
-   export OPENROUTER_PROVIDERS="DeepSeek,DeepInfra"    # optional: use only these providers
-   ./harness
-   ```
+3. Fill in `.env` next to `./harness` (template: `.env.example`; `.env` is gitignored, never commit it):
+   `LICHESS_TOKEN`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` (default `deepseek/deepseek-v4.1-flash-1214`),
+   optional `OPENROUTER_PROVIDERS="DeepSeek,DeepInfra"`. Variables already set in the shell override `.env`.
+   Then run `./harness`.
    Logs go to stderr, one line per tool call, prefixed with the game id.
 
 What the harness does:
 - Accepts standard-variant challenges at rapid, classical and correspondence speed; declines variants
-  (`standard`), bullet/blitz (`tooFast`) and anything past 10 concurrent games (`later`).
+  (`standard`), bullet/blitz (`tooFast`) and anything past 10 games (`later`). The limit is hard: an accepted challenge holds a slot
+  until its game starts (game id = challenge id), or for 60 s if it never starts.
 - One thread per game. Each of our turns is a fresh conversation: system prompt + a turn message
   (color, opponent, `board` description, `board moves` list, clocks, move-time budget, opponent's last move,
   draw offer, last turn's note). The model must call `note` then `move`/`offer_draw`; `info` any number of
@@ -60,7 +58,9 @@ What the harness does:
   running out, the harness plays the first legal move so the game goes on.
 - OpenRouter requests send `provider.require_parameters=true` (only providers that support tools) and
   `provider.only` from `OPENROUTER_PROVIDERS`.
-- Not done: chat replies, claiming victory when the opponent leaves, takebacks (Lichess bots can't take back anyway).
+- When the game stream says `opponentGone` with `claimWinInSeconds`, the harness waits that long and POSTs
+  `/api/bot/game/{id}/claim-victory` (retrying every 5 s if refused); `gone:false` cancels it.
+- Not done: chat replies, takebacks (Lichess bots can't take back anyway).
 
 System packages: `libcurl4-openssl-dev libyyjson-dev autoconf automake pkg-config`.
 

@@ -2,7 +2,7 @@
  *
  *   LICHESS_TOKEN=... OPENROUTER_API_KEY=... ./harness
  *
- * Env: OPENROUTER_MODEL (default deepseek/deepseek-chat), OPENROUTER_PROVIDERS (comma list,
+ * Env: OPENROUTER_MODEL (default deepseek/deepseek-v4.1-flash-1214), OPENROUTER_PROVIDERS (comma list,
  * e.g. "DeepSeek,DeepInfra": only these providers are used), LICHESS_URL and OPENROUTER_URL
  * (base URLs, overridden by the tests' mock server).
  *
@@ -132,7 +132,15 @@ static int is_id(const char *s)  /* Lichess ids go into URL paths: allow only [A
 /* ---- HTTP ---- */
 
 typedef int (*LineFn)(void *ctx, yyjson_val *root);  /* return nonzero to close the stream */
-typedef struct { Buf b; LineFn fn; void *ctx; } Sink; /* fn NULL: plain body collected in b */
+typedef struct { Buf b; LineFn fn; void *ctx; void (*tick)(void *ctx); } Sink; /* fn NULL: plain body in b; tick: ~1/s on streams */
+
+static int on_progress(void *u, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    Sink *k = u;
+    if (k->tick) k->tick(k->ctx);
+    return 0;
+}
 
 static size_t on_data(char *d, size_t s, size_t n, void *u)
 {
@@ -176,6 +184,11 @@ static long http(const char *url, const char *key, const char *body, int json, S
     if (k->fn) {  /* streams: drop a connection that sends nothing (not even keep-alives) for 60s */
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+        if (k->tick) {
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, k);
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        }
     }
     long code = -1;
     CURLcode rc = curl_easy_perform(c);
@@ -259,6 +272,7 @@ typedef struct {
     char id[32], opp[96], initial[128], note[2048];
     int white, has_clock, over;
     long handled;  /* move count we last acted on, so repeated states don't re-run a turn */
+    long claim_at; /* now_ms() at which we may claim victory because the opponent left; 0: not gone */
 } Game;
 
 typedef struct {
@@ -515,40 +529,69 @@ static int on_game(void *ctx, yyjson_val *r)
         fprintf(stderr, "[%s] playing %s against %s\n", g->id, g->white ? "white" : "black", g->opp);
         on_state(g, yyjson_obj_get(r, "state"));
     } else if (!strcmp(type, "gameState")) on_state(g, r);
-    /* shortcut: chatLine and opponentGone are ignored (no chat replies, no claim-victory) */
+    else if (!strcmp(type, "opponentGone")) {
+        int gone = yyjson_get_bool(yyjson_obj_get(r, "gone"));
+        long secs = jnum(r, "/claimWinInSeconds");
+        g->claim_at = gone ? now_ms() + (secs > 0 ? secs : 0) * 1000 + 1 : 0;
+        fprintf(stderr, gone ? "[%s] opponent left, claiming victory in %lds\n" : "[%s] opponent is back\n", g->id, secs);
+    }
+    /* shortcut: chatLine is ignored (no chat replies) */
     return g->over;
 }
 
 /* ---- active games and the event stream ---- */
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static char active[64][32];
-static int nactive;
+/* Accepted challenges hold a slot until their game starts (a Lichess game keeps its challenge's id),
+ * so MAX_GAMES is a hard limit. Games we did not accept (restarts, our own challenges) still get played. */
+static struct { char id[32]; int started; long since; } slot[64];
+static int nslot;
 
-static int claim(const char *id)
+static void drop(int i) { slot[i] = slot[--nslot]; }
+
+/* Challenge: 1 slot reserved, 0 full, -1 already have it. */
+static int reserve(const char *id)
 {
     pthread_mutex_lock(&mu);
-    int ok = nactive < 64;
-    for (int i = 0; i < nactive; i++) if (!strcmp(active[i], id)) ok = 0;
-    if (ok) snprintf(active[nactive++], sizeof active[0], "%s", id);
+    long t = now_ms();
+    int r = 1;
+    for (int i = 0; i < nslot; i++)  /* accepted but never started (cancelled): free after a minute */
+        if (!slot[i].started && t - slot[i].since > 60000) drop(i--);
+    for (int i = 0; i < nslot; i++) if (!strcmp(slot[i].id, id)) r = -1;
+    if (r == 1 && nslot >= MAX_GAMES) r = 0;
+    if (r == 1) { snprintf(slot[nslot].id, sizeof slot[0].id, "%s", id); slot[nslot].started = 0; slot[nslot++].since = t; }
     pthread_mutex_unlock(&mu);
-    return ok;
+    return r;
+}
+
+/* gameStart: 1 if the caller should start the game thread. */
+static int begin(const char *id)
+{
+    pthread_mutex_lock(&mu);
+    int i = 0, r = 0;
+    while (i < nslot && strcmp(slot[i].id, id)) i++;
+    if (i < nslot) r = !slot[i].started;
+    else if (nslot < 64) { snprintf(slot[nslot++].id, sizeof slot[0].id, "%s", id); r = 1; }
+    if (r) slot[i].started = 1;
+    pthread_mutex_unlock(&mu);
+    return r;
 }
 
 static void release(const char *id)
 {
     pthread_mutex_lock(&mu);
-    for (int i = 0; i < nactive; i++)
-        if (!strcmp(active[i], id)) { memcpy(active[i], active[--nactive], sizeof active[0]); break; }
+    for (int i = 0; i < nslot; i++) if (!strcmp(slot[i].id, id)) { drop(i); break; }
     pthread_mutex_unlock(&mu);
 }
 
-static int count_active(void)
+static void claim_tick(void *ctx)
 {
-    pthread_mutex_lock(&mu);
-    int n = nactive;
-    pthread_mutex_unlock(&mu);
-    return n;
+    Game *g = ctx;
+    if (!g->claim_at || now_ms() < g->claim_at) return;
+    char path[96];
+    snprintf(path, sizeof path, "/api/bot/game/%s/claim-victory", g->id);
+    fprintf(stderr, "[%s] claiming victory\n", g->id);
+    g->claim_at = lichess_post(path, NULL) == 200 ? 0 : now_ms() + 5000;  /* too early or refused: retry */
 }
 
 static void *game_thread(void *arg)
@@ -557,7 +600,7 @@ static void *game_thread(void *arg)
     char url[256];
     snprintf(url, sizeof url, "%s/api/bot/game/stream/%s", LICHESS, g->id);
     while (!g->over) {  /* reconnect until the game is over; a fresh gameFull resyncs us */
-        Sink k = {.fn = on_game, .ctx = g};
+        Sink k = {.fn = on_game, .ctx = g, .tick = claim_tick};
         long c = http(url, TOKEN, NULL, 0, &k, 0);
         free(k.b.p);
         if (g->over) break;
@@ -578,17 +621,20 @@ static int on_event(void *ctx, yyjson_val *r)
         if (!is_id(id) || !strcmp(jstr(r, "/challenge/challenger/id"), ME)) return 0;  /* ours, or junk */
         if (strcmp(jstr(r, "/challenge/variant/key"), "standard")) reason = "standard";
         else if (!strcmp(speed, "ultraBullet") || !strcmp(speed, "bullet") || !strcmp(speed, "blitz")) reason = "tooFast";
-        /* shortcut: accepted challenges count only once their game starts, so a burst can pass 10 */
-        else if (count_active() >= MAX_GAMES) reason = "later";
+        else {
+            int rs = reserve(id);
+            if (rs < 0) return 0;  /* repeated event for a challenge we already accepted */
+            if (!rs) reason = "later";
+        }
         char path[96], body[64];
         snprintf(path, sizeof path, "/api/challenge/%s/%s", id, reason ? "decline" : "accept");
         snprintf(body, sizeof body, "reason=%s", reason ? reason : "");
         fprintf(stderr, "harness: %s challenge %s from %s (%s %s)\n", reason ? "declining" : "accepting", id,
                 jstr(r, "/challenge/challenger/name"), jstr(r, "/challenge/variant/key"), speed);
-        lichess_post(path, reason ? body : NULL);
+        if (lichess_post(path, reason ? body : NULL) != 200 && !reason) release(id);
     } else if (!strcmp(type, "gameStart")) {
         const char *id = jstr(r, "/game/gameId");
-        if (!is_id(id) || !claim(id)) return 0;
+        if (!is_id(id) || !begin(id)) return 0;
         Game *g = calloc(1, sizeof *g);
         pthread_t th;
         if (!g) { release(id); return 0; }
@@ -606,23 +652,47 @@ static const char *env_or(const char *name, const char *def)
     return v && *v ? v : def;
 }
 
+/* KEY=VALUE lines from the .env next to the executable; variables already set win. */
+static void load_env(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[1024];
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *k = line + strspn(line, " \t"), *eq = strchr(k, '=');
+        if (*k == '#' || !eq) continue;
+        *eq = 0;
+        char *v = eq + 1;
+        size_t n = strlen(v);
+        if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) { v[n - 1] = 0; v++; }
+        if (!strncmp(k, "export ", 7)) k += 7;
+        k[strcspn(k, " \t")] = 0;
+        if (*k) setenv(k, v, 0);
+    }
+    fclose(f);
+}
+
 int main(void)
 {
+    ssize_t n = readlink("/proc/self/exe", BOARD, sizeof BOARD - 8);
+    char *slash = n > 0 ? memrchr(BOARD, '/', (size_t)n) : NULL;
+    if (!slash) { fprintf(stderr, "harness: cannot find my own path\n"); return 1; }
+    strcpy(slash + 1, ".env");
+    load_env(BOARD);
+    strcpy(slash + 1, "board");
+
     TOKEN = getenv("LICHESS_TOKEN");
     OR_KEY = getenv("OPENROUTER_API_KEY");
     if (!TOKEN || !*TOKEN || !OR_KEY || !*OR_KEY) {
         fprintf(stderr, "harness: set LICHESS_TOKEN and OPENROUTER_API_KEY\n");
         return 2;
     }
-    MODEL = env_or("OPENROUTER_MODEL", "deepseek/deepseek-chat");
+    MODEL = env_or("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1214");
     PROVIDERS = getenv("OPENROUTER_PROVIDERS");
     LICHESS = env_or("LICHESS_URL", "https://lichess.org");
     OPENROUTER = env_or("OPENROUTER_URL", "https://openrouter.ai/api/v1");
 
-    ssize_t n = readlink("/proc/self/exe", BOARD, sizeof BOARD - 8);
-    char *slash = n > 0 ? memrchr(BOARD, '/', (size_t)n) : NULL;
-    if (!slash) { fprintf(stderr, "harness: cannot find my own path\n"); return 1; }
-    strcpy(slash + 1, "board");
     if (access(BOARD, X_OK)) { fprintf(stderr, "harness: %s not found (build it with make)\n", BOARD); return 1; }
     TOOLS = yyjson_read(TOOLS_JSON, sizeof TOOLS_JSON - 1, 0);
     if (!TOOLS) { fprintf(stderr, "harness: bad built-in tool JSON\n"); return 1; }

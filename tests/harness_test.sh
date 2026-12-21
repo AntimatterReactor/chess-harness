@@ -11,7 +11,7 @@ LICHESS_URL=http://127.0.0.1:$port OPENROUTER_URL=http://127.0.0.1:$port/v1 LICH
 OPENROUTER_API_KEY=ok OPENROUTER_MODEL=test/model OPENROUTER_PROVIDERS="DeepSeek, DeepInfra" \
     ./harness 2> "$dir/harness.log" &
 h=$!
-for _ in $(seq 100); do grep -q 'game over' "$dir/harness.log" && break; sleep 0.1; done
+for _ in $(seq 200); do grep -q 'game over' "$dir/harness.log" && break; sleep 0.1; done
 
 fail=0
 check() { grep -qxF "$1" "$dir/$2" || { echo "FAIL: missing in $2: $1"; fail=1; }; }
@@ -23,6 +23,9 @@ check "TURN_MSG_OK" mock.log
 check "INFO_OK" mock.log
 check "NOTE_ERR_OK" mock.log
 check "MOVE e2e4" mock.log
-check "[g1] game over: resign, winner white" harness.log
+check "CHALLENGE c12 accept " mock.log
+check "CHALLENGE c13 decline reason=later" mock.log
+check "CLAIM g1" mock.log
+check "[g1] game over: timeout, winner white" harness.log
 [ $fail = 0 ] || { echo "--- mock.log"; cat "$dir/mock.log"; echo "--- harness.log"; cat "$dir/harness.log"; }
 exit $fail
