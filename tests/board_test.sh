@@ -43,6 +43,19 @@ expect "play castle e1h1"  "2kr3r/8/8/8/8/8/8/R4RK1 w - - 2 2"           play "r
 expect "play illegal"    "illegal move 'e2e5'"                          play "$START" e2e5
 expect "play bad uci"    "illegal move 'zz'"                            play "$START" zz
 expect "bad castling"    "bad castling field"                           "4k3/8/8/8/8/8/8/4K3 w KKKKKK - 0 1"
+HANG="r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 2 3"
+expect "scan quiet"      "  +0: b1c3 b1a3 g1h3"                         scan "$START"
+expect "scan threats"    "Threats against Black if nothing is done: h5f7 is checkmate, c4f7 wins 1." scan "$HANG"
+expect "scan mate next"  "g8f6, ALLOWS MATE by h5f7"                    scan "$HANG"
+expect "scan mate"       "checkmate"                              scan "$HANG" a7a6
+expect "scan hangs"      "-9: d8h4, best capture against it h5h4"       scan "$HANG"
+expect "scan pinned"     "  +3: f3d5, takes knight"                      scan "1k6/1b6/8/3n4/8/5B2/8/1R2K3 w - - 0 1"
+expect "scan promo"      "  +8: a7a8q"                                  scan "8/P6k/8/8/8/8/8/K7 w - - 0 1"
+expect "scan ep"         "  +0: e5d6, takes pawn en passant"             scan "$START" e2e4 a7a6 e4e5 d7d5
+expect "scan mate takes" "h5f7, takes pawn, checkmate"                  scan "$HANG" a7a6
+expect "scan lost"       "  lost: c6e7 g8e7, ALLOWS MATE by c4f7"       scan "$HANG"
+expect "many queens"     "White to move"                                "QQQQQQQQ/Qk5Q/Q1K4Q/Q6Q/Q6Q/Q6Q/Q6Q/QQQQQQQQ w - - 0 1"
+expect "scan bad line"   "illegal move 'e2e5'"                          scan "$START" e2e5
 # Reference perft counts (chessprogramming.org) validate move generation end to end.
 expect "perft start"     "197281"                                       perft "$START" 4
 expect "perft kiwipete"  "97862"                                        perft "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1" 3

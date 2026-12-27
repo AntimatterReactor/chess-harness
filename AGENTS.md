@@ -16,7 +16,7 @@ LLM's turn protocol are in `SPEC`. Read it first.
 
 | File | What it is |
 |------|-----------|
-| `board.c` | Standalone `board` executable, libc only. `board <FEN>` prints the position for the LLM (SPEC a–c, plus check/mate/stalemate and pins). `info <FEN> <sq>` is SPEC tool 2 (attacks, defenders, x-ray batteries, pin, legal moves). `moves <FEN>` lists legal moves in UCI. `play <FEN> <uci>...` applies Lichess moves and prints the new FEN. `perft <FEN> <n>` checks the move generator. |
+| `board.c` | Standalone `board` executable, libc only. `board <FEN>` prints the position for the LLM (SPEC a–c, plus check/mate/stalemate and pins). `info <FEN> <sq>` is SPEC tool 2 (attacks, defenders, x-ray batteries, pin, legal moves). `moves <FEN>` lists legal moves in UCI. `scan <FEN> [<uci>...]` plays the moves, then checks every legal move one reply deep: net material by static exchange, checks, mates in one, new threats (no search, no positional score). `play <FEN> <uci>...` applies Lichess moves and prints the new FEN. `perft <FEN> <n>` checks the move generator. |
 | `main.c` | `harness` executable: Lichess Bot API client + OpenRouter LLM loop. Holds the system prompt (`SYSTEM_PROMPT`) and tool schemas (`TOOLS_JSON`). Runs `board` (found next to itself) for every position. |
 | `configure.ac`, `Makefile.am` | Build. `configure` already checks for libcurl and yyjson. |
 | `tests/board_test.sh` | Checks of `board`'s output (assert-style). Runs with `make check`. |
@@ -41,21 +41,26 @@ autoreconf -i && ./configure && make && make check
    `curl -X POST -H "Authorization: Bearer $LICHESS_TOKEN" https://lichess.org/api/bot/account/upgrade`
 3. Fill in `.env` next to `./harness` (template: `.env.example`; `.env` is gitignored, never commit it):
    `LICHESS_TOKEN`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` (default `deepseek/deepseek-v4.1-flash-1214`),
-   optional `OPENROUTER_PROVIDERS="fireworks/spot/flex,deepseek,deepinfra"` (first choice, then fallbacks). Variables already set in the shell override `.env`.
-   Then run `./harness`.
-   Logs go to stderr, one line per tool call, prefixed with the game id.
+   optional `OPENROUTER_PROVIDERS="pearl-research/fp4,relace/prime,fireworks/spot"` (first choice, then fallbacks). Variables already set in the shell override `.env`.
+   Then run `./harness` (add `-v` or `--verbose` for model replies and tool calls).
+   Logs go to stderr; verbose tool-call lines are prefixed with the game id.
 
 What the harness does:
 - Accepts standard-variant challenges at rapid, classical and correspondence speed; declines variants
   (`standard`), bullet/blitz (`tooFast`) and anything past 10 games (`later`). The limit is hard: an accepted challenge holds a slot
   until its game starts (game id = challenge id), or for 60 s if it never starts.
 - One thread per game. Each of our turns is a fresh conversation: system prompt + a turn message
-  (color, opponent, `board` description, `board moves` list, clocks, move-time budget, opponent's last move,
-  draw offer, last turn's note). The model must call `note` then `move`/`offer_draw`; `info` any number of
-  times; `resign` ends the turn. Bad calls get an error message back.
-- Move-time budget: 1/20 of our clock plus 3/4 of the increment, at most 3 min and half the clock; 5 min for
+  (color, opponent, `board` description, `board moves` list, `board scan` check, clocks, move-time budget, opponent's last move,
+  draw offer, last turn's note). The model must call `note` then `move`/`offer_draw`; `info` and `try` (`board scan` after a line of moves)
+  any number of times; `resign` ends the turn. Bad calls get an error message back.
+- Move-time budget: 1/20 of our clock plus 3/4 of the increment, at most 3 min and half the clock; 30 min for
   correspondence. After 3 bad tool calls, 30 LLM round-trips, a hard OpenRouter error (4xx) or the budget
-  running out, the harness plays the first legal move so the game goes on.
+  running out, the harness plays the first `board scan` move (best by material) so the game goes on.
+- Thinking by speed (`speed` in `gameFull`), same model for all: rapid and faster use reasoning effort `none`, classical
+  `low`, correspondence `high`. Correspondence uses `OPENROUTER_PROVIDERS_CORR` (flex tier first), the rest `OPENROUTER_PROVIDERS`.
+- Once half the budget is used, the request is cut off and resent with effort `none` and an order to note and move at once.
+- `--verbose` logs seconds, tokens, reasoning tokens, provider and reasoning text for each model reply
+  (a reply that was cut off has no text).
 - OpenRouter requests send `provider.require_parameters=true` (only providers that support tools), plus
   `provider.only` and `provider.order` from `OPENROUTER_PROVIDERS` (first choice, then fallbacks).
 - When the game stream says `opponentGone` with `claimWinInSeconds`, the harness waits that long and POSTs

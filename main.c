@@ -2,8 +2,8 @@
  *
  *   LICHESS_TOKEN=... OPENROUTER_API_KEY=... ./harness
  *
- * Env: OPENROUTER_MODEL (default deepseek/deepseek-v4.1-flash-1214), OPENROUTER_PROVIDERS (ordered comma list,
- * e.g. "fireworks/spot/flex,deepseek": first choice then fallbacks), LICHESS_URL and OPENROUTER_URL
+ * Env: OPENROUTER_PROVIDERS_CORR (providers for correspondence games), OPENROUTER_MODEL (default deepseek/deepseek-v4.1-flash-1214), OPENROUTER_PROVIDERS (ordered comma list,
+ * e.g. "pearl-research/fp4,relace/prime": first choice then fallbacks), LICHESS_URL and OPENROUTER_URL
  * (base URLs, overridden by the tests' mock server).
  *
  * One thread follows the event stream and accepts standard rapid/classical/correspondence
@@ -48,27 +48,41 @@ static const char SYSTEM_PROMPT[] =
     "1. move(move): play a move in UCI notation, from-square then to-square: e2e4, g1f3. "
     "Castling is the king's move (e1g1, e1c1, e8g8, e8c8). A promotion adds the piece letter: e7e8q. "
     "Only moves from the legal list are accepted.\n"
-    "2. info(square): what the piece on that square (for example \"f3\") sees, attacks and defends, "
-    "what attacks and defends it, its pins, x-rays and legal moves. On an empty square it tells "
-    "which pieces control it.\n"
-    "3. resign(): give up the game. Discouraged: only when the position is completely lost.\n"
-    "4. offer_draw(move): play a move and offer a draw with it, or accept your opponent's offer. "
+    "2. info(squares): for each square in the array (for example [\"f3\", \"e4\"]), what the piece "
+    "there sees, attacks and defends, what attacks and defends it, its pins, x-rays and legal moves. "
+    "On an empty square it tells which pieces control it. Batch several squares into one call.\n"
+    "3. try(moves): play a line from the current position on a scratch board, for example [\"e2e4\"] or "
+    "[\"e2e4\", \"d7d5\"], and get the tactical check for the side to move next. After one move of "
+    "yours it shows every reply your opponent has.\n"
+    "4. resign(): give up the game. Discouraged: only when the position is completely lost.\n"
+    "5. offer_draw(move): play a move and offer a draw with it, or accept your opponent's offer. "
     "Only allowed after move 20, unless your opponent is offering a draw.\n"
-    "5. note(text): write a note for your next turn: your plan, the threats to watch, the idea "
+    "6. note(text): write a note for your next turn: your plan, the threats to watch, the idea "
     "behind your move.\n\n"
-    "Analyze the board and choose the best move. Call info as often as you like, then call note "
-    "and then move, in that order. Once you move, this conversation is erased and a new turn "
-    "starts; only your note carries over. Watch your clock: if you run out of time for the move, "
-    "the harness plays a move for you.";
+    "Analyze efficiently and choose a good move; do not search for perfection. Every turn comes with a "
+    "tactical check of all your legal moves, computed exactly: material won or lost to the opponent's "
+    "best capture, mates in one and new threats. Trust it and do not recompute it. It sees one reply "
+    "deep and knows nothing about position or plans: that is your job. Pick two or three candidates "
+    "from it, verify a sharp one with try instead of simulating it in your head, then call note and "
+    "move together in one response. Never spend the whole move budget deliberating. Once you move, this conversation "
+    "is erased and a new turn starts; only your note carries over. If you run out of time, the "
+    "harness interrupts you and plays a move for you.";
 
 static const char TOOLS_JSON[] =
     "[{\"type\":\"function\",\"function\":{\"name\":\"note\",\"description\":\"Write a note for your next "
     "turn. Call it before move.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":"
     "\"string\",\"description\":\"Your plan and the threats to watch.\"}},\"required\":[\"text\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"info\",\"description\":\"Describe what the piece on a "
-    "square attacks, defends and is attacked by, or who controls an empty square.\",\"parameters\":{"
-    "\"type\":\"object\",\"properties\":{\"square\":{\"type\":\"string\",\"description\":\"A square, a1 to "
-    "h8.\"}},\"required\":[\"square\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"info\",\"description\":\"For each square, describe "
+    "what its piece attacks, defends and is attacked by, or who controls an empty square. Batch "
+    "several squares into one call.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"squares\":{"
+    "\"type\":\"array\",\"items\":{\"type\":\"string\",\"description\":\"A square, a1 to h8.\"},"
+    "\"minItems\":1,\"maxItems\":16,\"description\":\"Squares to inspect.\"}},\"required\":[\"squares\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"try\",\"description\":\"Play a line of legal moves "
+    "on a scratch board, both sides in turn, and get the tactical check for the side to move next. "
+    "Does not play the move in the game.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"moves\":{"
+    "\"type\":\"array\",\"items\":{\"type\":\"string\",\"description\":\"UCI move, e.g. e2e4.\"},"
+    "\"minItems\":1,\"maxItems\":8,\"description\":\"Moves in order, starting with yours.\"}},"
+    "\"required\":[\"moves\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"move\",\"description\":\"Play a legal move in UCI "
     "notation. Ends your turn.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"move\":{\"type\":"
     "\"string\",\"description\":\"UCI move, e.g. e2e4 or e7e8q.\"}},\"required\":[\"move\"]}}},"
@@ -79,9 +93,19 @@ static const char TOOLS_JSON[] =
     "{\"type\":\"function\",\"function\":{\"name\":\"resign\",\"description\":\"Resign the game. "
     "Discouraged.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
 
-static const char *LICHESS, *OPENROUTER, *TOKEN, *OR_KEY, *MODEL, *PROVIDERS;
+static const char *LICHESS, *OPENROUTER, *TOKEN, *OR_KEY, *MODEL, *PROVIDERS, *CORR_PROVIDERS;
 static char BOARD[4096], ME[64];
 static yyjson_doc *TOOLS;
+static int VERBOSE;
+
+static void vlog(const char *fmt, ...)
+{
+    if (!VERBOSE) return;
+    va_list a;
+    va_start(a, fmt);
+    vfprintf(stderr, fmt, a);
+    va_end(a);
+}
 
 /* ---- buffers ---- */
 
@@ -132,14 +156,17 @@ static int is_id(const char *s)  /* Lichess ids go into URL paths: allow only [A
 /* ---- HTTP ---- */
 
 typedef int (*LineFn)(void *ctx, yyjson_val *root);  /* return nonzero to close the stream */
-typedef struct { Buf b; LineFn fn; void *ctx; void (*tick)(void *ctx); } Sink; /* fn NULL: plain body in b; tick: ~1/s on streams */
+typedef struct { Buf b; LineFn fn; void *ctx; void (*tick)(void *ctx); long abort_at; } Sink;
+/* fn NULL: plain body in b; tick: ~1/s on streams; abort_at: now_ms() deadline, or 0 */
+
+static long now_ms(void);
 
 static int on_progress(void *u, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
 {
     (void)a; (void)b; (void)c; (void)d;
     Sink *k = u;
     if (k->tick) k->tick(k->ctx);
-    return 0;
+    return k->abort_at && now_ms() >= k->abort_at;
 }
 
 static size_t on_data(char *d, size_t s, size_t n, void *u)
@@ -188,15 +215,18 @@ static long http(const char *url, const char *key, const char *body, int json, S
         if (k->tick) {  /* game streams: claim victories and drop connections silent for 60s */
             curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
             curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
-            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
-            curl_easy_setopt(c, CURLOPT_XFERINFODATA, k);
-            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         }
+    }
+    if (k->tick || k->abort_at) {
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, k);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     }
     long code = -1;
     CURLcode rc = curl_easy_perform(c);
     if (rc == CURLE_OK || k->fn) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    if (rc != CURLE_OK) fprintf(stderr, "harness: %s: %s\n", url, curl_easy_strerror(rc));
+    if (rc != CURLE_OK && !(k->abort_at && now_ms() >= k->abort_at))
+        fprintf(stderr, "harness: %s: %s\n", url, curl_easy_strerror(rc));
     curl_slist_free_all(h);
     curl_easy_cleanup(c);
     return code ? code : -1;
@@ -258,12 +288,14 @@ static int is_uci(const char *s)
         && (n == 4 || (s[4] && strchr("qrbn", s[4])));
 }
 
-/* First move of `board moves` output ("  white knight on g1: g1h3 g1f3"), for when the model fails. */
-static int first_legal(const char *legal, char out[8])
+/* First move of a `board scan` or `board moves` list ("  +0: g1h3 g1f3"), for when the model fails.
+ * Starts at the "legal moves" header: the threats line above it names the opponent's moves. */
+static int first_legal(const char *list, char out[8])
 {
-    for (const char *p = strstr(legal, ": "); p; p = strstr(p + 1, ": ")) {
+    const char *head = strcasestr(list, "legal moves");
+    for (const char *p = head ? strstr(head, ": ") : NULL; p; p = strstr(p + 1, ": ")) {
         char m[8] = "";
-        sscanf(p + 2, "%7s", m);
+        sscanf(p + 2, "%7[a-h1-8qrbn]", m);  /* stops at the comma in "e2a6, takes bishop" */
         if (is_uci(m)) { strcpy(out, m); return 1; }
     }
     return 0;
@@ -274,6 +306,7 @@ static int first_legal(const char *legal, char out[8])
 typedef struct {
     char id[32], opp[96], initial[128], note[2048];
     int white, has_clock, over;
+    int slow;      /* classical or correspondence: think before moving */
     long handled;  /* move count we last acted on, so repeated states don't re-run a turn */
     long claim_at; /* now_ms() at which we may claim victory because the opponent left; 0: not gone */
 } Game;
@@ -305,11 +338,36 @@ static void do_tool(Turn *t, const char *name, yyjson_val *args, Buf *res)
         return;
     }
     if (!strcmp(name, "info")) {
-        if (!(s = yyjson_get_str(yyjson_obj_get(args, "square")))) {
-            t->bad++; bprintf(res, "Error: info needs a \"square\" string like \"e4\"."); return;
+        yyjson_val *squares = yyjson_obj_get(args, "squares");
+        size_t count = yyjson_arr_size(squares);
+        if (!count || count > 16) {
+            t->bad++; bprintf(res, "Error: info needs a \"squares\" array with 1 to 16 squares."); return;
         }
-        const char *a[] = {"info", t->fen, s};
-        if (run_board(res, a, 3)) t->bad++;
+        size_t i, max;
+        yyjson_val *square;
+        yyjson_arr_foreach(squares, i, max, square) {
+            if (!(s = yyjson_get_str(square))) {
+                t->bad++; bprintf(res, "Error: every entry in \"squares\" must be a string like \"e4\".");
+                continue;
+            }
+            if (res->n) bprintf(res, "\n");
+            const char *a[] = {"info", t->fen, s};
+            if (run_board(res, a, 3)) t->bad++;
+        }
+        return;
+    }
+    if (!strcmp(name, "try")) {
+        yyjson_val *moves = yyjson_obj_get(args, "moves"), *mv;
+        size_t count = yyjson_arr_size(moves), i, max;
+        const char *a[10] = {"scan", t->fen};
+        if (!count || count > 8) {
+            t->bad++; bprintf(res, "Error: try needs a \"moves\" array with 1 to 8 UCI moves."); return;
+        }
+        yyjson_arr_foreach(moves, i, max, mv)
+            if (!(a[i + 2] = yyjson_get_str(mv))) {
+                t->bad++; bprintf(res, "Error: every entry in \"moves\" must be a string like \"e2e4\"."); return;
+            }
+        run_board(res, a, (int)count + 2);  /* an illegal guess costs nothing: only a scratch board */
         return;
     }
     if (!strcmp(name, "resign")) {
@@ -324,7 +382,7 @@ static void do_tool(Turn *t, const char *name, yyjson_val *args, Buf *res)
     int draw = !strcmp(name, "offer_draw");
     if (!draw && strcmp(name, "move")) {
         t->bad++;
-        bprintf(res, "Error: unknown tool \"%s\". Use note, info, move, offer_draw or resign.", name);
+        bprintf(res, "Error: unknown tool \"%s\". Use note, info, try, move, offer_draw or resign.", name);
         return;
     }
     char uci[8] = "";
@@ -370,13 +428,14 @@ static long now_ms(void)
 
 static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st)
 {
-    Buf desc = {0}, legal = {0}, msg = {0};
-    const char *a1[] = {fen}, *a2[] = {"moves", fen};
+    Buf desc = {0}, legal = {0}, scan = {0}, msg = {0};
+    const char *a1[] = {fen}, *a2[] = {"moves", fen}, *a3[] = {"scan", fen};
     run_board(&desc, a1, 1);
     run_board(&legal, a2, 2);
+    run_board(&scan, a3, 2);
 
     long my = jnum(st, g->white ? "/wtime" : "/btime"), opp = jnum(st, g->white ? "/btime" : "/wtime");
-    long inc = jnum(st, g->white ? "/winc" : "/binc"), budget = 300000;
+    long inc = jnum(st, g->white ? "/winc" : "/binc"), budget = 1800000;  /* no clock: 30 min, flex tiers are slow */
     if (g->has_clock) {  /* spend ~1/20 of the clock plus most of the increment, never over half */
         budget = my / 20 + inc * 3 / 4;
         if (budget > 180000) budget = 180000;
@@ -388,8 +447,8 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
     const char *sp = strrchr(fen, ' ');
     t.fullmove = sp ? atoi(sp + 1) : 1;
 
-    bprintf(&msg, "You are playing as %s against %s.\n\n%s\n%s\n", g->white ? "White" : "Black", g->opp,
-            S(&desc), S(&legal));
+    bprintf(&msg, "You are playing as %s against %s.\n\n%s\n%s\n%s\n", g->white ? "White" : "Black", g->opp,
+            S(&desc), S(&legal), S(&scan));
     if (g->has_clock) {
         char c1[24], c2[24];
         fmt_clock(my, c1);
@@ -407,17 +466,20 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
     yyjson_mut_val *root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
     yyjson_mut_obj_add_str(d, root, "model", MODEL);
+    yyjson_mut_val *reasoning = yyjson_mut_obj_add_obj(d, root, "reasoning");
+    yyjson_mut_obj_add_str(d, reasoning, "effort", !g->slow ? "none" : g->has_clock ? "low" : "high");
     yyjson_mut_val *msgs = yyjson_mut_obj_add_arr(d, root, "messages");
     add_msg(d, msgs, "system", SYSTEM_PROMPT);
     add_msg(d, msgs, "user", S(&msg));
     yyjson_mut_obj_add_val(d, root, "tools", yyjson_val_mut_copy(d, yyjson_doc_get_root(TOOLS)));
     yyjson_mut_val *prov = yyjson_mut_obj_add_obj(d, root, "provider");
     yyjson_mut_obj_add_bool(d, prov, "require_parameters", true);  /* only providers that support tools */
-    if (PROVIDERS && *PROVIDERS) {
+    const char *providers = g->has_clock ? PROVIDERS : CORR_PROVIDERS;
+    if (providers && *providers) {
         yyjson_mut_val *only = yyjson_mut_obj_add_arr(d, prov, "only");
         yyjson_mut_val *order = yyjson_mut_obj_add_arr(d, prov, "order");
         char list[512], *save, *p;
-        snprintf(list, sizeof list, "%s", PROVIDERS);
+        snprintf(list, sizeof list, "%s", providers);
         for (p = strtok_r(list, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
             while (*p == ' ') p++;
             if (*p) {
@@ -429,26 +491,46 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
 
     char url[512];
     snprintf(url, sizeof url, "%s/chat/completions", OPENROUTER);
-    long deadline = now_ms() + budget;
+    long deadline = now_ms() + budget, soft_at = deadline - budget / 2;  /* think for half, then answer without thinking */
+    int urgent = 0;
     for (int calls = 0; !t.done && t.bad < MAX_BAD && calls < MAX_CALLS; calls++) {
-        long left = deadline - now_ms();
+        long now = now_ms(), left = deadline - now;
         if (left <= 0) { fprintf(stderr, "[%s] out of time for this move\n", g->id); break; }
+        if (!urgent && now >= soft_at) {
+            urgent = 1;
+            char warning[160];
+            snprintf(warning, sizeof warning, "Only %ld seconds remain. Stop analyzing: call note with one short sentence "
+                     "and move, both in this response. Do not call info or try.", (left + 999) / 1000);
+            add_msg(d, msgs, "user", warning);
+            yyjson_mut_obj_put(reasoning, yyjson_mut_str(d, "effort"), yyjson_mut_str(d, "none"));
+        }
         char *body = yyjson_mut_write(d, 0, NULL);
-        Sink k = {0};
+        Sink k = {.abort_at = urgent ? deadline : soft_at};
         long code = http(url, OR_KEY, body, 1, &k, left / 1000 + 1);
+        long took = now_ms() - now;
         free(body);
         yyjson_doc *resp = code == 200 ? yyjson_read(S(&k.b), k.b.n, 0) : NULL;
-        yyjson_val *m = yyjson_ptr_get(yyjson_doc_get_root(resp), "/choices/0/message");
+        yyjson_val *rr = yyjson_doc_get_root(resp), *m = yyjson_ptr_get(rr, "/choices/0/message");
+        vlog("[%s] reply %d: %ld.%lds, %ld prompt + %ld output tokens (%ld reasoning), %s\n", g->id, calls + 1,
+             took / 1000, took % 1000 / 100, jnum(rr, "/usage/prompt_tokens"), jnum(rr, "/usage/completion_tokens"),
+             jnum(rr, "/usage/completion_tokens_details/reasoning_tokens"), m ? jstr(rr, "/provider") : "no answer");
         if (!m) {
-            fprintf(stderr, "[%s] OpenRouter %ld: %.300s\n", g->id, code, S(&k.b));
+            int soft_stop = !urgent && code == -1 && now_ms() >= soft_at;
+            if (soft_stop) fprintf(stderr, "[%s] thinking time is up; requesting an immediate move\n", g->id);
+            else fprintf(stderr, "[%s] OpenRouter %ld: %.300s\n", g->id, code, S(&k.b));
             free(k.b.p);
             yyjson_doc_free(resp);
-            if (code == 429 || code == -1 || code >= 500 || code == 200) { sleep(2); continue; }
+            if (soft_stop) continue;
+            if (code == 429 || code == -1 || code >= 500 || code == 200) {
+                if (now_ms() < deadline) sleep(g->has_clock ? 2 : 30);  /* a busy flex tier needs time, not 30 quick retries */
+                continue;
+            }
             break;  /* 4xx: bad key, no credits, bad model: retrying won't help */
         }
         free(k.b.p);
-        const char *text = jstr(m, "/content");
-        if (*text) fprintf(stderr, "[%s] model: %.300s\n", g->id, text);
+        const char *text = jstr(m, "/content"), *thought = jstr(m, "/reasoning");
+        if (*thought) vlog("[%s] thinking: %s\n", g->id, thought);
+        if (*text) vlog("[%s] model: %.300s\n", g->id, text);
         yyjson_mut_arr_append(msgs, yyjson_val_mut_copy(d, m));
         yyjson_val *calls_v = yyjson_obj_get(m, "tool_calls");
         if (!yyjson_arr_size(calls_v)) {
@@ -463,7 +545,7 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
             Buf res = {0};
             if (t.done) bprintf(&res, "Ignored: your turn is over.");
             else do_tool(&t, name, yyjson_doc_get_root(args), &res);
-            fprintf(stderr, "[%s] %s(%.80s) -> %.120s\n", g->id, name, argstr, S(&res));
+            vlog("[%s] %s(%.80s) -> %.120s\n", g->id, name, argstr, S(&res));
             yyjson_doc_free(args);
             yyjson_mut_val *tm = yyjson_mut_arr_add_obj(d, msgs);
             yyjson_mut_obj_add_str(d, tm, "role", "tool");
@@ -474,13 +556,14 @@ static void play_turn(Game *g, const char *fen, const char *last, yyjson_val *st
         yyjson_doc_free(resp);
     }
     char mv[8];
-    if (!t.done && first_legal(S(&legal), mv)) {
+    if (!t.done && (first_legal(S(&scan), mv) || first_legal(S(&legal), mv))) {
         fprintf(stderr, "[%s] model gave no legal move, playing %s for it\n", g->id, mv);
         post_move(g, mv, 0);
     }
     yyjson_mut_doc_free(d);
     free(desc.p);
     free(legal.p);
+    free(scan.p);
     free(msg.p);
 }
 
@@ -533,7 +616,9 @@ static int on_game(void *ctx, yyjson_val *r)
         const char *f = jstr(r, "/initialFen");
         snprintf(g->initial, sizeof g->initial, "%s", !*f || !strcmp(f, "startpos") ? STARTPOS : f);
         g->has_clock = yyjson_is_obj(yyjson_obj_get(r, "clock"));
-        fprintf(stderr, "[%s] playing %s against %s\n", g->id, g->white ? "white" : "black", g->opp);
+        g->slow = !g->has_clock || !strcmp(jstr(r, "/speed"), "classical");
+        fprintf(stderr, "[%s] playing %s against %s, %s\n", g->id, g->white ? "white" : "black", g->opp,
+                g->slow ? "slow game: thinking on" : "fast game: thinking off");
         on_state(g, yyjson_obj_get(r, "state"));
     } else if (!strcmp(type, "gameState")) on_state(g, r);
     else if (!strcmp(type, "opponentGone")) {
@@ -680,8 +765,16 @@ static void load_env(const char *path)
     fclose(f);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) VERBOSE = 1;
+        else {
+            fprintf(stderr, "usage: %s [-v|--verbose]\n", argv[0]);
+            return 2;
+        }
+    }
+
     ssize_t n = readlink("/proc/self/exe", BOARD, sizeof BOARD - 8);
     char *slash = n > 0 ? memrchr(BOARD, '/', (size_t)n) : NULL;
     if (!slash) { fprintf(stderr, "harness: cannot find my own path\n"); return 1; }
@@ -697,6 +790,7 @@ int main(void)
     }
     MODEL = env_or("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1214");
     PROVIDERS = getenv("OPENROUTER_PROVIDERS");
+    CORR_PROVIDERS = env_or("OPENROUTER_PROVIDERS_CORR", "fireworks/spot/flex,relace/prime,fireworks/spot");
     LICHESS = env_or("LICHESS_URL", "https://lichess.org");
     OPENROUTER = env_or("OPENROUTER_URL", "https://openrouter.ai/api/v1");
 
@@ -720,8 +814,8 @@ int main(void)
         fprintf(stderr, "harness: warning: %s is not a BOT account yet, the Bot API will refuse it\n", ME);
     yyjson_doc_free(acc);
     free(k.b.p);
-    fprintf(stderr, "harness: logged in as %s, model %s, providers %s\n", ME, MODEL,
-            PROVIDERS && *PROVIDERS ? PROVIDERS : "any");
+    fprintf(stderr, "harness: logged in as %s, model %s, providers %s; correspondence: %s\n", ME, MODEL,
+            PROVIDERS && *PROVIDERS ? PROVIDERS : "any", CORR_PROVIDERS);
 
     snprintf(url, sizeof url, "%s/api/stream/event", LICHESS);
     for (;;) {

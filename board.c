@@ -4,6 +4,8 @@
  *   board info "<FEN>" <sq>    what the piece on <sq> attacks/defends, its pins,
  *                              x-rays and legal moves, and what attacks/defends it
  *   board moves "<FEN>"        every legal move, in UCI, grouped by piece
+ *   board scan "<FEN>" [<uci>..]  play the moves, then a one-reply tactical check of every
+ *                              legal move: material won or lost, checks, mates, new threats
  *   board play "<FEN>" <uci>.. apply UCI moves (as Lichess sends them), print the new FEN
  *   board perft "<FEN>" <n>    count leaf positions at depth n (move generator self-check)
  */
@@ -270,7 +272,8 @@ static int gen_legal(const Pos *p, Move out[])
 {
     int white = p->side == 'w', nc = 0, n = 0, a[32];
     Move cand[256];
-#define PUSH(f, t, pr) (cand[nc++] = (Move){(f), (t), (pr)})
+/* shortcut: moves past 256 are dropped, only impossible FENs (dozens of queens) have that many */
+#define PUSH(f, t, pr) do { if (nc < 256) cand[nc++] = (Move){(f), (t), (pr)}; } while (0)
     for (int s = 0; s < 64; s++) {
         char pc = p->sq[s];
         if (pc == '.' || is_white(pc) != white) continue;
@@ -501,6 +504,143 @@ static void list_moves(const Pos *p)
     }
 }
 
+/* ---- scan: material tactics one reply deep (static exchanges, not a search engine) ---- */
+
+/* Material a move takes at once, counting a promotion's gain. */
+static int taken(const Pos *p, Move m)
+{
+    int v = piece_value(p->sq[m.to]);
+    if (tolower((unsigned char)p->sq[m.from]) == 'p' && m.to == p->ep) v = 1;
+    return v + (m.promo ? piece_value(m.promo) - 1 : 0);
+}
+
+/* What a move nets once both sides finish capturing on its target square, cheapest piece first.
+ * Uses legal moves, so pinned pieces do not recapture. */
+static int exchange(const Pos *p, Move m)
+{
+    Pos q = make_move(p, m);
+    Move mv[256];
+    int n = gen_legal(&q, mv), best = -1, low = 1000;
+    for (int i = 0; i < n; i++) {
+        if (mv[i].to != m.to) continue;
+        char pc = q.sq[mv[i].from];
+        int v = tolower((unsigned char)pc) == 'k' ? 100 : piece_value(pc);
+        if (v < low) low = v, best = i;
+    }
+    int reply = best < 0 ? 0 : exchange(&q, mv[best]);
+    return taken(p, m) - (reply > 0 ? reply : 0);
+}
+
+static int in_check(const Pos *p) { return attacked(p, king_sq(p, p->side == 'w'), p->side != 'w'); }
+
+static int is_mate(const Pos *p, Move m)
+{
+    Move mv[256];
+    Pos q = make_move(p, m);
+    return in_check(&q) && !gen_legal(&q, mv);
+}
+
+/* The same position with the other side to move: "what if I passed?" Only valid when not in check. */
+static Pos pass(const Pos *p)
+{
+    Pos q = *p;
+    q.side = p->side == 'w' ? 'b' : 'w';
+    q.ep = -1;
+    return q;
+}
+
+/* Best exchange for the side to move on each target square (0 = nothing to win there). */
+static void targets(const Pos *p, int won[64], Move by[64])
+{
+    Move mv[256];
+    int n = gen_legal(p, mv);
+    memset(won, 0, 64 * sizeof *won);
+    for (int i = 0; i < n; i++) {
+        if (!taken(p, mv[i])) continue;
+        int g = exchange(p, mv[i]);
+        if (g > won[mv[i].to]) won[mv[i].to] = g, by[mv[i].to] = mv[i];
+    }
+}
+
+typedef struct { Move m; int net, rank; char why[256]; } Scan;
+
+static void scan_move(const Pos *p, const int had[64], Scan *s)
+{
+    Pos q = make_move(p, s->m);
+    Move mv[256], by[64];
+    int n = gen_legal(&q, mv), check = in_check(&q), won[64], worst = 0, at = -1;
+    size_t len = 0;
+    char u[6], nm[3];
+    s->why[0] = 0;
+#define WHY(...) (len += (size_t)snprintf(s->why + len, sizeof s->why - len, __VA_ARGS__))
+    s->net = s->rank = taken(p, s->m);
+    if (p->sq[s->m.to] != '.') WHY(", takes %s", piece_name(p->sq[s->m.to]));
+    else if (tolower((unsigned char)p->sq[s->m.from]) == 'p' && s->m.to == p->ep) WHY(", takes pawn en passant");
+    if (!n) {
+        WHY(check ? ", checkmate" : ", stalemate (draw)");
+        s->rank = check ? 1000 : -500;
+        return;
+    }
+    if (check) WHY(", check");
+    for (int i = 0; i < n; i++)
+        if (is_mate(&q, mv[i])) {
+            move_uci(mv[i], u);
+            WHY(", ALLOWS MATE by %s", u);
+            s->net = 0;
+            s->rank = -1000;
+            return;
+        }
+    targets(&q, won, by);
+    for (int i = 0; i < 64; i++) if (won[i] > worst) worst = won[i], at = i;
+    if (at >= 0) { move_uci(by[at], u); WHY(", best capture against it %s", u); }
+    s->net = s->rank -= worst;
+    if (check) return;
+    Pos again = pass(&q);
+    targets(&again, won, by);
+    for (int i = 0, any = 0; i < 64; i++)  /* even 64 squares fit in why[] */
+        if (won[i] && !had[i]) { sq_name(i, nm); WHY("%s %s", any++ ? "" : ", new threat on", nm); }
+#undef WHY
+}
+
+static void scan(const Pos *p)
+{
+    static Scan s[256];
+    Move mv[256], by[64];
+    int n = gen_legal(p, mv), won[64], had[64], any = 0;
+    const char *us = p->side == 'w' ? "White" : "Black";
+    char u[6];
+    if (!n) { printf("%s has no legal moves: %s.\n", us, in_check(p) ? "checkmate" : "stalemate"); return; }
+    if (!in_check(p)) {
+        Pos q = pass(p);
+        Move om[256];
+        int k = gen_legal(&q, om);
+        targets(&q, won, by);
+        printf("Threats against %s if nothing is done:", us);
+        for (int i = 0; i < k; i++)
+            if (is_mate(&q, om[i])) { move_uci(om[i], u); printf("%s %s is checkmate", any++ ? "," : "", u); }
+        for (int i = 0; i < 64; i++)
+            if (won[i]) { move_uci(by[i], u); printf("%s %s wins %d", any++ ? "," : "", u, won[i]); }
+        printf("%s.\n", any ? "" : " none");
+    }
+    targets(p, had, by);
+    for (int i = 0; i < n; i++) { s[i].m = mv[i]; scan_move(p, had, &s[i]); }
+    printf("%s's legal moves by net material after the opponent's best capture, best first:\n", us);
+    for (int left = n; left; ) {  /* moves with the same result share a line */
+        int b = -1;
+        for (int i = 0; i < n; i++) if (s[i].m.from >= 0 && (b < 0 || s[i].rank > s[b].rank)) b = i;
+        Scan top = s[b];
+        if (top.rank == -1000) printf("  lost:"); else printf("  %+d:", top.net);
+        for (int i = b; i < n; i++) {
+            if (s[i].m.from < 0 || s[i].rank != top.rank || s[i].net != top.net || strcmp(s[i].why, top.why)) continue;
+            move_uci(s[i].m, u);
+            printf(" %s", u);
+            s[i].m.from = -1;
+            left--;
+        }
+        printf("%s\n", top.why);
+    }
+}
+
 /* Parse a UCI move from outside and accept it only if it is legal here. */
 static int parse_legal_uci(const Pos *p, const char *uci, Move *out)
 {
@@ -526,6 +666,7 @@ static int usage(void)
 {
     fprintf(stderr, "usage: board \"<FEN>\"\n       board info \"<FEN>\" <square>\n"
                     "       board moves \"<FEN>\"\n       board play \"<FEN>\" <uci> [<uci>...]\n"
+                    "       board scan \"<FEN>\" [<uci>...]\n"
                     "       board perft \"<FEN>\" <depth>\n");
     return 2;
 }
@@ -546,7 +687,8 @@ int main(int argc, char **argv)
         info(&p, s);
         return 0;
     }
-    if (argc < 3 || (strcmp(argv[1], "moves") && strcmp(argv[1], "play") && strcmp(argv[1], "perft")))
+    if (argc < 3 || (strcmp(argv[1], "moves") && strcmp(argv[1], "play") && strcmp(argv[1], "scan")
+                     && strcmp(argv[1], "perft")))
         return usage();
     if ((err = parse_fen(argv[2], &p))) { fprintf(stderr, "board: invalid FEN: %s\n", err); return 1; }
     if (!strcmp(argv[1], "moves")) {
@@ -557,7 +699,8 @@ int main(int argc, char **argv)
         if (d < 1 || d > 6) { fprintf(stderr, "board: perft depth must be 1..6\n"); return 1; }
         printf("%ld\n", perft(&p, d));
     } else {
-        if (argc < 4) return usage();
+        int scanning = !strcmp(argv[1], "scan");
+        if (argc < 4 && !scanning) return usage();
         for (int i = 3; i < argc; i++) {
             Move m;
             if (!parse_legal_uci(&p, argv[i], &m)) {
@@ -566,7 +709,7 @@ int main(int argc, char **argv)
             }
             p = make_move(&p, m);
         }
-        print_fen(&p);
+        if (scanning) scan(&p); else print_fen(&p);
     }
     return 0;
 }
