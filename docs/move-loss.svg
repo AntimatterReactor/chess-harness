@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 288" width="760" height="288" role="img" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif"><title>Average loss per move, in pawns</title><desc>Random 3.46, rapid 1.23, tactical check 1.05, classical 1.02</desc><rect width="760" height="288" fill="#ffffff"/>
+<text x="20.0" y="32.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Average loss per move, in pawns</text>
+<text x="20.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">48 positions graded by Stockfish 19. Lower is better. Blue: DeepSeek.</text>
+<line x1="270.0" x2="270.0" y1="78" y2="244" stroke="#c2c2c2"/>
+<text x="270.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">0</text>
+<line x1="377.5" x2="377.5" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="377.5" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">1</text>
+<line x1="485.0" x2="485.0" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="485.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">2</text>
+<line x1="592.5" x2="592.5" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="592.5" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">3</text>
+<line x1="700.0" x2="700.0" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="700.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">4</text>
+<text x="258.0" y="105.5" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Random legal move</text>
+<path d="M270.0 91.0 H638.0 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#c2c2c2"/>
+<text x="650.0" y="105.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">3.46</text>
+<text x="258.0" y="145.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Rapid, thinking off</text>
+<path d="M270.0 131.0 H398.2 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#257de0"/>
+<text x="410.2" y="145.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">1.23</text>
+<text x="258.0" y="185.5" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Tactical check, no model</text>
+<path d="M270.0 171.0 H378.9 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#c2c2c2"/>
+<text x="390.9" y="185.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">1.05</text>
+<text x="258.0" y="225.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Classical, low effort</text>
+<path d="M270.0 211.0 H375.6 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#257de0"/>
+<text x="387.6" y="225.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">1.02</text>
+</svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 288" width="760" height="288" role="img" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif"><title>Average time per move</title><desc>36.1, 23.0, 21.3 and 4.9 seconds</desc><rect width="760" height="288" fill="#ffffff"/>
+<text x="20.0" y="32.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Average time per move</text>
+<text x="20.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Same 6 positions at 15+10, one run each. Blue: the rapid setting used now.</text>
+<line x1="270.0" x2="270.0" y1="78" y2="244" stroke="#c2c2c2"/>
+<text x="270.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">0 s</text>
+<line x1="377.5" x2="377.5" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="377.5" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">10 s</text>
+<line x1="485.0" x2="485.0" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="485.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">20 s</text>
+<line x1="592.5" x2="592.5" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="592.5" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">30 s</text>
+<line x1="700.0" x2="700.0" y1="78" y2="244" stroke="#e7e7e7"/>
+<text x="700.0" y="264.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">40 s</text>
+<text x="258.0" y="105.5" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Before the tactical check</text>
+<path d="M270.0 91.0 H654.1 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#c2c2c2"/>
+<text x="666.1" y="105.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">36.1 s</text>
+<text x="258.0" y="145.5" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Tactical check, thinking on</text>
+<path d="M270.0 131.0 H513.2 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#c2c2c2"/>
+<text x="525.2" y="145.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">23.0 s</text>
+<text x="258.0" y="185.5" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Same, faster hosts</text>
+<path d="M270.0 171.0 H495.0 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#c2c2c2"/>
+<text x="507.0" y="185.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">21.3 s</text>
+<text x="258.0" y="225.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tactical check, thinking off</text>
+<path d="M270.0 211.0 H318.7 q4 0 4 4 v12 q0 4 -4 4 H270.0 Z" fill="#257de0"/>
+<text x="330.7" y="225.5" font-size="13" fill="#191919" text-anchor="start" font-weight="400">4.9 s</text>
+</svg>
