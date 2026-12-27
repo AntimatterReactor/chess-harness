@@ -137,3 +137,7 @@ about 2 to 3 US cents.
 - No chat replies and no takebacks.
 - The ratings come from offline games, not from Lichess. Classical and correspondence have only been tested on single positions.
 - The model resigned all 10 of the test games it lost. Whether any resignation came too early was not checked.
+
+## License
+
+Copyright 2026 Ezra Alvarion. Licensed under the [Apache License 2.0](LICENSE).
